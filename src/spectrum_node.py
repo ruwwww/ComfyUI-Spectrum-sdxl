@@ -2,6 +2,11 @@ import math
 import torch
 from .forecaster import ChebyshevForecaster, Spectrum
 
+try:
+    from comfy.patcher_extension import WrappersMP
+except ImportError:  # older ComfyUI without sampling wrappers
+    WrappersMP = None
+
 class SpectrumSDXL:
     @classmethod
     def INPUT_TYPES(s):
@@ -31,17 +36,25 @@ class SpectrumSDXL:
         model.spectrum_state = state
 
         state = {
-            # Keyed per item (see _item_keys) instead of by batch index, so that cond and
-            # uncond keep separate histories and a changing batch size cannot overflow a list.
+            # Keyed per conditioning item (see _item_keys) instead of by batch index, so that
+            # cond and uncond keep separate histories even when ComfyUI runs them in separate calls.
             "forecasters": {},
             "num_cached": {},
-            # Sampling step index. Advanced when the timestep decreases, not once per call:
-            # ComfyUI may run cond and uncond in separate calls for the same step.
+            # Step index: one per model evaluation (one calc_cond_batch), however many
+            # model calls ComfyUI splits that evaluation into.
             "cnt": 0,
+            "started": False,
             "curr_ws": float(window_size),
             "last_t": None,
             "total_runs": 0,
             "estimated_total_steps": steps,
+            # True while sampling runs under our OUTER_SAMPLE wrapper.
+            "managed": False,
+            # Nesting depth of our CALC_COND_BATCH wrapper.
+            "in_eval": 0,
+            # (kind, uuid) occurrences already seen in the current step, so that a cond
+            # duplicated with the same uuid gets a distinct key even across split calls.
+            "seen_in_step": {},
         }
         
         # Remove any lingering hooks from previously bypassed models to clear global memory leaks
@@ -55,39 +68,87 @@ class SpectrumSDXL:
 
         forecast_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
 
+        def _reset():
+            state["forecasters"] = {}
+            state["num_cached"] = {}
+            state["cnt"] = 0
+            state["started"] = False
+            state["seen_in_step"] = {}
+            state["curr_ws"] = float(window_size)
+            state["total_runs"] += 1
+            print(f"[Spectrum] Detected new pass ({state['total_runs']}) - Reset state")
+
+        def _advance_step():
+            # The first evaluation of a pass is step 0; every later one moves to the next step.
+            state["seen_in_step"] = {}
+            if not state["started"]:
+                state["started"] = True
+                return
+            if state["cnt"] >= warmup_steps:
+                state["curr_ws"] += flex_window
+            state["cnt"] += 1
+
+        def spectrum_outer_sample_wrapper(executor, *args, **kwargs):
+            # Start of a sampling run: reset here instead of guessing from the timestep.
+            _reset()
+            state["managed"] = True
+            try:
+                return executor(*args, **kwargs)
+            finally:
+                # Release forecaster tensors (VRAM) as soon as sampling ends.
+                state["managed"] = False
+                state["forecasters"] = {}
+                state["num_cached"] = {}
+                state["seen_in_step"] = {}
+                state["last_t"] = None
+
+        def spectrum_calc_cond_batch_wrapper(executor, *args, **kwargs):
+            # One model evaluation. ComfyUI may run its conds in several model calls
+            # (cond/uncond split under memory pressure, different areas, ...); they all
+            # belong to this step. Multi-evaluation samplers (heun, ...) still count each
+            # evaluation as a step, as before.
+            if state["managed"]:
+                _advance_step()
+            state["in_eval"] += 1
+            try:
+                return executor(*args, **kwargs)
+            finally:
+                state["in_eval"] -= 1
+
         def _item_keys(c, batch_size):
-            # One stable key per batch item: (cond_or_uncond kind, occurrence of that kind, index in chunk).
+            # One stable key per batch item: (cond_or_uncond kind, cond uuid, occurrence, index in chunk).
             # The model input is the conds of this call concatenated in cond_or_uncond order.
-            cou = c.get("transformer_options", {}).get("cond_or_uncond") if isinstance(c, dict) else None
+            to = c.get("transformer_options", {}) if isinstance(c, dict) else {}
+            cou = to.get("cond_or_uncond")
             if cou and batch_size % len(cou) == 0:
+                uuids = to.get("uuids")
+                if not uuids or len(uuids) != len(cou):
+                    uuids = [None] * len(cou)
                 per = batch_size // len(cou)
-                seen = {}
+                seen = state["seen_in_step"]
                 keys = []
-                for kind in cou:
-                    occ = seen.get(kind, 0)
-                    seen[kind] = occ + 1
-                    keys.extend((kind, occ, j) for j in range(per))
+                for kind, uid in zip(cou, uuids):
+                    occ = seen.get((kind, uid), 0)
+                    seen[(kind, uid)] = occ + 1
+                    keys.extend((kind, uid, occ, j) for j in range(per))
                 return keys
-            return [(None, 0, i) for i in range(batch_size)]
+            return [(None, None, 0, i) for i in range(batch_size)]
 
         def spectrum_unet_wrapper(model_function, kwargs):
             x, timestep, c = kwargs["input"], kwargs["timestep"], kwargs["c"]
             batch_size = x.shape[0]
             t_scalar = timestep[0].item() if isinstance(timestep, torch.Tensor) and timestep.numel() > 0 else float(timestep)
 
-            if state["last_t"] is None or t_scalar > state["last_t"]:
-                state["forecasters"] = {}
-                state["num_cached"] = {}
-                state["cnt"] = 0
-                state["curr_ws"] = float(window_size)
-                state["total_runs"] += 1
-                print(f"[Spectrum] Detected new pass ({state['total_runs']}) - Reset state")
-            elif t_scalar < state["last_t"]:
-                # Next sampling step. A call at the same timestep (cond/uncond split by ComfyUI
-                # under memory pressure) belongs to the current step and must not advance it.
-                if state["cnt"] >= warmup_steps:
-                    state["curr_ws"] += flex_window
-                state["cnt"] += 1
+            if not state["managed"]:
+                # Fallback when the sampling wrappers did not run (e.g. older ComfyUI):
+                # previous behaviour, one call = one step, new pass when the timestep goes up.
+                if state["last_t"] is None or t_scalar > state["last_t"]:
+                    _reset()
+                _advance_step()
+            elif state["in_eval"] == 0:
+                # Sampling is wrapped but this call bypassed calc_cond_batch (custom code
+                # calling the model directly): count it as its own step.
+                _advance_step()
 
             state["last_t"] = t_scalar
 
@@ -116,6 +177,11 @@ class SpectrumSDXL:
                         do_actual[i] = (state["num_cached"][key] + 1) % math.floor(state["curr_ws"]) == 0
                     else:
                         do_actual[i] = True
+
+            # If items of one call disagree, run the real model for all of them: slicing the
+            # call's conditioning (ControlNet, transformer_options, ...) per item is not safe.
+            if do_actual.any() and not do_actual.all():
+                do_actual[:] = True
 
             real_mask = do_actual
             forecast_mask = ~do_actual
@@ -190,6 +256,12 @@ class SpectrumSDXL:
             new_model.model_options = copy.deepcopy(model.model_options)
             
         new_model.set_model_unet_function_wrapper(spectrum_unet_wrapper)
+        if WrappersMP is not None and hasattr(new_model, "add_wrapper_with_key"):
+            # Replace (not stack) wrappers when patching a model that was already patched.
+            new_model.remove_wrappers_with_key(WrappersMP.OUTER_SAMPLE, "spectrum")
+            new_model.remove_wrappers_with_key(WrappersMP.CALC_COND_BATCH, "spectrum")
+            new_model.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, "spectrum", spectrum_outer_sample_wrapper)
+            new_model.add_wrapper_with_key(WrappersMP.CALC_COND_BATCH, "spectrum", spectrum_calc_cond_batch_wrapper)
         return (new_model,)
 
 NODE_CLASS_MAPPINGS = {"SpectrumSDXL": SpectrumSDXL }
