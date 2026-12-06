@@ -31,11 +31,15 @@ class SpectrumSDXL:
         model.spectrum_state = state
 
         state = {
-            "forecasters": None,  
+            # Keyed per item (see _item_keys) instead of by batch index, so that cond and
+            # uncond keep separate histories and a changing batch size cannot overflow a list.
+            "forecasters": {},
+            "num_cached": {},
+            # Sampling step index. Advanced when the timestep decreases, not once per call:
+            # ComfyUI may run cond and uncond in separate calls for the same step.
             "cnt": 0,
-            "num_cached": [0],  
             "curr_ws": float(window_size),
-            "last_t": -1,
+            "last_t": None,
             "total_runs": 0,
             "estimated_total_steps": steps,
         }
@@ -51,34 +55,54 @@ class SpectrumSDXL:
 
         forecast_stream = torch.cuda.Stream() if torch.cuda.is_available() else None
 
+        def _item_keys(c, batch_size):
+            # One stable key per batch item: (cond_or_uncond kind, occurrence of that kind, index in chunk).
+            # The model input is the conds of this call concatenated in cond_or_uncond order.
+            cou = c.get("transformer_options", {}).get("cond_or_uncond") if isinstance(c, dict) else None
+            if cou and batch_size % len(cou) == 0:
+                per = batch_size // len(cou)
+                seen = {}
+                keys = []
+                for kind in cou:
+                    occ = seen.get(kind, 0)
+                    seen[kind] = occ + 1
+                    keys.extend((kind, occ, j) for j in range(per))
+                return keys
+            return [(None, 0, i) for i in range(batch_size)]
+
         def spectrum_unet_wrapper(model_function, kwargs):
             x, timestep, c = kwargs["input"], kwargs["timestep"], kwargs["c"]
             batch_size = x.shape[0]
             t_scalar = timestep[0].item() if isinstance(timestep, torch.Tensor) and timestep.numel() > 0 else float(timestep)
 
-            if t_scalar > state["last_t"]:
-                state["forecasters"] = None
+            if state["last_t"] is None or t_scalar > state["last_t"]:
+                state["forecasters"] = {}
+                state["num_cached"] = {}
                 state["cnt"] = 0
-                state["num_cached"] = [0] * batch_size
                 state["curr_ws"] = float(window_size)
                 state["total_runs"] += 1
                 print(f"[Spectrum] Detected new pass ({state['total_runs']}) - Reset state")
+            elif t_scalar < state["last_t"]:
+                # Next sampling step. A call at the same timestep (cond/uncond split by ComfyUI
+                # under memory pressure) belongs to the current step and must not advance it.
+                if state["cnt"] >= warmup_steps:
+                    state["curr_ws"] += flex_window
+                state["cnt"] += 1
 
             state["last_t"] = t_scalar
 
-            if state["forecasters"] is None:
-                state["forecasters"] = [
-                    Spectrum(
+            keys = _item_keys(c, batch_size)
+            for key in keys:
+                if key not in state["forecasters"]:
+                    state["forecasters"][key] = Spectrum(
                         cheb_like=ChebyshevForecaster(M=m, K=100, lam=lam, t_max=float(steps)),
                         w=w
-                    ) for _ in range(batch_size)
-                ]
-            
-            if len(state["num_cached"]) != batch_size:
-                state["num_cached"] = [0] * batch_size
+                    )
+                    state["num_cached"][key] = 0
 
             do_actual = torch.ones(batch_size, dtype=torch.bool, device=x.device)
             for i in range(batch_size):
+                key = keys[i]
                 is_micro_final = False
                 if stop_caching_step == -1:
                     auto_stop = int(state["estimated_total_steps"] * 0.8)
@@ -88,8 +112,8 @@ class SpectrumSDXL:
                     is_micro_final = True
                 if state["cnt"] >= warmup_steps and not is_micro_final:
                     # Match harness_port.py: FORCE actual forward if not enough cached points yet
-                    if state["forecasters"][i].ready():
-                        do_actual[i] = (state["num_cached"][i] + 1) % math.floor(state["curr_ws"]) == 0
+                    if state["forecasters"][key].ready():
+                        do_actual[i] = (state["num_cached"][key] + 1) % math.floor(state["curr_ws"]) == 0
                     else:
                         do_actual[i] = True
 
@@ -118,8 +142,8 @@ class SpectrumSDXL:
                     real_indices = real_indices.tolist()
 
                 for i, idx in enumerate(real_indices):
-                    state["forecasters"][idx].update(state["cnt"], raw_real[i])
-                    state["num_cached"][idx] = 0
+                    state["forecasters"][keys[idx]].update(state["cnt"], raw_real[i])
+                    state["num_cached"][keys[idx]] = 0
 
                 print(f"[Spectrum] Step {state['cnt']}: Real forward (RAW captured) for {real_mask.sum().item()} items")
 
@@ -136,29 +160,25 @@ class SpectrumSDXL:
                 if forecast_stream:
                     with torch.cuda.stream(forecast_stream):
                         for j, i in enumerate(forecast_indices):
-                            raw_pred = state["forecasters"][i].predict(state["cnt"])  # forecasted RAW 4D tensor
+                            raw_pred = state["forecasters"][keys[i]].predict(state["cnt"])  # forecasted RAW 4D tensor
                             out_forecast[j] = raw_pred
 
                         out[forecast_mask] = out_forecast
                         for i in forecast_indices:
-                            state["num_cached"][i] += 1
+                            state["num_cached"][keys[i]] += 1
                     torch.cuda.current_stream().wait_stream(forecast_stream)
                 else:
                     # CPU fallback
                     for j, i in enumerate(forecast_indices):
-                        raw_pred = state["forecasters"][i].predict(state["cnt"])
+                        raw_pred = state["forecasters"][keys[i]].predict(state["cnt"])
                         out_forecast[j] = raw_pred
 
                     out[forecast_mask] = out_forecast
                     for i in forecast_indices:
-                        state["num_cached"][i] += 1
+                        state["num_cached"][keys[i]] += 1
 
                 print(f"[Spectrum] Step {state['cnt']}: Forecast (RAW predicted) for {forecast_mask.sum().item()} items")
 
-            if state["cnt"] >= warmup_steps:
-                state["curr_ws"] += flex_window
-
-            state["cnt"] += 1
             return out
 
         new_model = model.clone()
